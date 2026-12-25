@@ -1424,20 +1424,17 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     );
   }
 
-  void schedule(bool resetTimer = false) {
+  void schedule() {
     if (updatesDeferred) {
       dirty = true;
       return;
     }
     if (timer != 0) {
-      if (!resetTimer) {
-        return;
-      }
-      g_source_remove(std::exchange(timer, 0));
+      return;
     }
     // A folder that changes continuously is rescanned at most every other scan duration, so scanning cannot
-    // consume the whole main thread. For active writes in large directories, coalesce with a quiet-time window
-    // before patching the modified child in place.
+    // consume the whole main thread. For active writes in large directories, coalesce into a single leading-edge
+    // window before patching modified children in place, without restarting the timer on further writes.
     auto delay = std::clamp(2 * lastScanDuration, kMonitorDelay, kMaxMonitorDelay);
     if (!monitorNeedsFullRescan && !monitorChangedChildren.empty() && monitorHasContentChange) {
       delay = std::max(delay, kMonitorWriteQuietDelay);
@@ -1455,14 +1452,15 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
                 && !state->dirty
                 && state->snapshot.status == DirectoryStatus::Ready
                 && (!state->scan || !state->scan->enumerating)
-                && !state->patchRunning
             ) {
-              std::vector<std::string> names(
-                  state->monitorChangedChildren.begin(), state->monitorChangedChildren.end()
-              );
-              state->monitorChangedChildren.clear();
-              state->monitorHasContentChange = false;
-              state->beginPatch(std::move(names), true);
+              if (!state->patchRunning) {
+                std::vector<std::string> names(
+                    state->monitorChangedChildren.begin(), state->monitorChangedChildren.end()
+                );
+                state->monitorChangedChildren.clear();
+                state->monitorHasContentChange = false;
+                state->beginPatch(std::move(names), true);
+              }
             } else {
               state->monitorChangedChildren.clear();
               state->monitorNeedsFullRescan = false;
@@ -1485,8 +1483,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     };
     const auto name = childName(file);
     // For large directories, non-structural single-child content changes (e.g. active recordings) patch
-    // only the changed child(ren) in place after a quiet-time debounce instead of deep-copying
-    // and rescanning the entire directory on every write chunk.
+    // only the changed child(ren) in place after a bounded coalesce window instead of rescanning the
+    // entire directory on every write chunk.
     const bool isNonStructuralChildEvent = name != nullptr
         && std::string_view(name.get()) != ".hidden"
         && (event == G_FILE_MONITOR_EVENT_CHANGED || event == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT);
@@ -1509,13 +1507,10 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
             && (monitorChangedChildren.size() < kMaxIncrementalBatch || monitorChangedChildren.contains(name.get()));
         if (canPatch) {
           monitorChangedChildren.emplace(name.get());
-          const bool wasContentChange = monitorHasContentChange;
           if (event == G_FILE_MONITOR_EVENT_CHANGED) {
             monitorHasContentChange = true;
-          } else if (event == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
-            monitorHasContentChange = false;
           }
-          schedule(event == G_FILE_MONITOR_EVENT_CHANGED || wasContentChange != monitorHasContentChange);
+          schedule();
           return;
         }
       }
@@ -1784,11 +1779,6 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     if (scan != targetScan || !scan->enumerating || scan->silent || scan->background || batch.empty()) {
       return;
     }
-    for (auto& entry : batch) {
-      if (entry.id == 0) {
-        entry.id = identify(entry);
-      }
-    }
     if (snapshot.incrementalResults && !snapshot.entries.empty()) {
       snapshot.entries = DirectoryEntries::concatenate({snapshot.entries, DirectoryEntries(std::move(batch))});
     } else {
@@ -1799,7 +1789,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     notify();
   }
 
-  // Local folders: readdir and statx on a worker, streaming batches for huge/slow folders.
+  // Local folders: readdir and statx on a worker, avoiding per-entry GIO objects and stat() calls.
   void listNatively(std::string path) {
     scan->path = path;
     struct Job {
@@ -1807,9 +1797,6 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       std::size_t limit = 0;
       NativeListing listing;
       bool catalogue = false;
-      bool streamBatches = false;
-      std::weak_ptr<State> state;
-      std::weak_ptr<Scan> scan;
     };
     auto* task = g_task_new(
         nullptr, scan->cancellable.get(),
@@ -1822,48 +1809,16 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
         },
         new Request{.state = weak_from_this(), .scan = scan}
     );
-    const bool useCatalogue = catalogueEnabled && !resolveId;
-    const bool streamBatches = !useCatalogue && !scan->silent && !scan->background && !haveListing;
     g_task_set_task_data(
         task,
         new Job{
-            .path = std::move(path),
-            .limit = entryLimit,
-            .listing = {},
-            .catalogue = useCatalogue,
-            .streamBatches = streamBatches,
-            .state = weak_from_this(),
-            .scan = scan,
+            .path = std::move(path), .limit = entryLimit, .listing = {}, .catalogue = catalogueEnabled && !resolveId
         },
         [](gpointer data) { delete static_cast<Job*>(data); }
     );
     g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable* cancellable) {
       auto& job = *static_cast<Job*>(data);
-      std::function<void(std::vector<DirectoryEntry>)> onBatch;
-      if (job.streamBatches) {
-        onBatch = [weakState = job.state, weakScan = job.scan](std::vector<DirectoryEntry> batch) {
-          struct BatchPayload {
-            std::weak_ptr<State> state;
-            std::weak_ptr<Scan> scan;
-            std::vector<DirectoryEntry> batch;
-          };
-          auto* payload = new BatchPayload{.state = weakState, .scan = weakScan, .batch = std::move(batch)};
-          g_main_context_invoke_full(
-              nullptr, G_PRIORITY_DEFAULT_IDLE,
-              [](gpointer raw) -> gboolean {
-                auto* p = static_cast<BatchPayload*>(raw);
-                if (const auto owner = p->state.lock(); owner) {
-                  if (const auto activeScan = p->scan.lock(); activeScan) {
-                    owner->publishIncrementalBatch(activeScan, std::move(p->batch));
-                  }
-                }
-                return G_SOURCE_REMOVE;
-              },
-              payload, [](gpointer raw) { delete static_cast<BatchPayload*>(raw); }
-          );
-        };
-      }
-      job.listing = listNativeFolder(job.path, job.limit, cancellable, job.catalogue, onBatch);
+      job.listing = listNativeFolder(job.path, job.limit, cancellable, job.catalogue);
       g_task_return_boolean(task, TRUE);
     });
     g_object_unref(task);
@@ -1882,8 +1837,6 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       folderIdentity = listing.folderIdentity;
     }
     if (listing.unsupported) {
-      // GIO lists the folder from the start, so its first batch replaces any already streamed.
-      snapshot.incrementalResults = false;
       enumerate();
       return;
     }
@@ -1899,12 +1852,9 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       scan->catalogue = std::move(listing.catalogue);
     }
     // A folder lists each name once, so IDs come straight from the published table without a scan table.
-    // Reuse any IDs already assigned during incremental streaming of this scan so row identity stays stable.
     for (auto& entry : listing.entries) {
       if (resolveId) {
         entry.id = resolveId(entry);
-      } else if (const auto streamed = scan->identities.find(entry.name); streamed != scan->identities.end()) {
-        entry.id = streamed->second;
       } else if (
           const auto previous = scan->matchByIdentity ? identities.findMatching(entry) : identities.find(entry.name)
       ) {
@@ -2829,7 +2779,11 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     }
 
     if (!changed) {
-      syncProbe();
+      if (dirty || !monitorChangedChildren.empty()) {
+        schedule();
+      } else {
+        syncProbe();
+      }
       return;
     }
 
@@ -2846,7 +2800,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     if (scan != currentScan) {
       return;
     }
-    if (dirty) {
+    if (dirty || !monitorChangedChildren.empty()) {
       schedule();
     } else {
       syncProbe();
