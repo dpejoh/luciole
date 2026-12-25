@@ -1779,21 +1779,30 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     }
   }
 
-  void publishIncrementalBatch(const std::shared_ptr<Scan>& targetScan, std::vector<DirectoryEntry> batch) {
-    if (scan != targetScan || !scan->enumerating || scan->silent || scan->background || batch.empty()) {
+  // Shows the rows a slow first GIO listing has read so far, at growing intervals.
+  void publishIncrementalBatch() {
+    const auto now = std::chrono::steady_clock::now();
+    if (scan->background
+        || haveListing
+        || scan->entries.size() - scan->incrementalPublishedCount < kIncrementalPublishMinEntries
+        || now - scan->lastIncrementalPublish < scan->incrementalInterval) {
       return;
     }
-    if (snapshot.incrementalResults && !snapshot.entries.empty()) {
-      snapshot.entries = DirectoryEntries::concatenate({snapshot.entries, DirectoryEntries(std::move(batch))});
-    } else {
-      snapshot.entries = DirectoryEntries(std::move(batch));
-    }
-    snapshot.status = DirectoryStatus::Loading;
+    DirectoryEntries batch(
+        std::vector<DirectoryEntry>(
+            scan->entries.begin() + static_cast<std::ptrdiff_t>(scan->incrementalPublishedCount), scan->entries.end()
+        )
+    );
+    scan->incrementalPublishedCount = scan->entries.size();
+    scan->lastIncrementalPublish = now;
+    scan->incrementalInterval = std::min(scan->incrementalInterval * 2, kIncrementalMaxInterval);
+    snapshot.entries = snapshot.incrementalResults ? DirectoryEntries::concatenate({snapshot.entries, std::move(batch)})
+                                                   : std::move(batch);
     snapshot.incrementalResults = true;
     notify();
   }
 
-  // Local folders: readdir and statx on a worker, avoiding per-entry GIO objects and stat() calls.
+  // Local folders: readdir and statx on a worker, published in one step.
   void listNatively(std::string path) {
     scan->path = path;
     struct Job {
@@ -2244,14 +2253,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
         snapshot.entries = snapshot.entries.withFacts(std::move(facts));
       }
     } else {
-      bool anyMatch = false;
-      for (std::size_t i = 0; i < snapshot.entries.size(); ++i) {
-        if (names.contains(snapshot.entries.brief(i).name)) {
-          anyMatch = true;
-          break;
-        }
-      }
-      if (!anyMatch) {
+      if (std::ranges::none_of(names, [this](const auto& name) { return identities.findIndex(name).has_value(); })) {
         return;
       }
       std::vector<DirectoryEntry> entries(snapshot.entries.begin(), snapshot.entries.end());
@@ -2494,25 +2496,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
               if (limited) {
                 state->complete(FileError{FileErrorKind::Unsupported, i18n::tr("location.listing.tree-limit")});
               } else {
-                if (!state->scan->silent
-                    && !state->scan->background
-                    && !state->haveListing
-                    && state->scan->entries.size() - state->scan->incrementalPublishedCount
-                        >= kIncrementalPublishMinEntries) {
-                  const auto now = std::chrono::steady_clock::now();
-                  if (now - state->scan->lastIncrementalPublish >= state->scan->incrementalInterval) {
-                    std::vector<DirectoryEntry> slice(
-                        state->scan->entries.begin()
-                            + static_cast<std::ptrdiff_t>(state->scan->incrementalPublishedCount),
-                        state->scan->entries.end()
-                    );
-                    state->scan->incrementalPublishedCount = state->scan->entries.size();
-                    state->scan->lastIncrementalPublish = now;
-                    state->scan->incrementalInterval =
-                        std::min(state->scan->incrementalInterval * 2, kIncrementalMaxInterval);
-                    state->publishIncrementalBatch(state->scan, std::move(slice));
-                  }
-                }
+                state->publishIncrementalBatch();
                 if (!prefetch && state->scan == request->scan) {
                   state->nextBatch();
                 }

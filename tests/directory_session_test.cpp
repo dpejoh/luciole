@@ -2061,17 +2061,9 @@ namespace {
   // without running a full directory rescan in either eager or catalogue mode.
   void testLargeDirectorySingleFileEditPatchesInPlace(Pump& pump) {
     Fixture fixture;
-    const int dirfd = ::open(fixture.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    TEST_CHECK(dirfd >= 0);
     for (int i = 0; i < 640; ++i) {
-      const auto name = std::format("recording-{:04d}.mp4", i);
-      const int fd = ::openat(dirfd, name.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
-      TEST_CHECK(fd >= 0);
-      const char payload[] = "mp4";
-      TEST_CHECK(::write(fd, payload, 3) == 3);
-      ::close(fd);
+      fixture.write(std::format("recording-{:04d}.mp4", i), "mp4");
     }
-    ::close(dirfd);
     fs::create_symlink(fixture.path / "recording-0001.mp4", fixture.path / "link.mp4");
 
     // Eager mode: a full rescan would re-run resolveLinks() and increment linkChecks past 1.
@@ -2161,17 +2153,9 @@ namespace {
   // Multiple staggered writers in a large directory must not starve in-place updates by pushing out the timer.
   void testLargeDirectoryConcurrentWritesDoNotStarve(Pump& pump) {
     Fixture fixture;
-    const int dirfd = ::open(fixture.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    TEST_CHECK(dirfd >= 0);
     for (int i = 0; i < 640; ++i) {
-      const auto name = std::format("recording-{:04d}.mp4", i);
-      const int fd = ::openat(dirfd, name.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
-      TEST_CHECK(fd >= 0);
-      const char payload[] = "mp4";
-      TEST_CHECK(::write(fd, payload, 3) == 3);
-      ::close(fd);
+      fixture.write(std::format("recording-{:04d}.mp4", i), "mp4");
     }
-    ::close(dirfd);
     fs::create_symlink(fixture.path / "recording-0003.mp4", fixture.path / "link.mp4");
 
     std::atomic<int> linkChecks{0};
