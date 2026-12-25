@@ -105,7 +105,8 @@ namespace {
   constexpr int kBatchSize = 64;
   // Delay between a change notification and its rescan; slow scans extend it up to the maximum.
   constexpr std::chrono::milliseconds kMonitorDelay{80};
-  constexpr std::chrono::milliseconds kMonitorWriteQuietDelay{400};
+  // Collects writes to existing files in large folders before patching their rows.
+  constexpr std::chrono::milliseconds kMonitorWriteDelay{400};
   constexpr std::chrono::milliseconds kMaxMonitorDelay{2000};
   constexpr std::size_t kLargeDirPatchThreshold = 512;
   constexpr std::size_t kIncrementalPublishMinEntries = 512;
@@ -759,8 +760,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
   guint timer = 0;
   bool dirty = false;
   bool entriesAccessInvalidated = false;
+  // Written files waiting for a patch; a full rescan requested by `dirty` covers them.
   std::unordered_set<std::string> monitorChangedChildren;
-  bool monitorNeedsFullRescan = false;
   bool monitorHasContentChange = false;
   bool networkFs = false;
   bool automount = false;
@@ -1289,7 +1290,6 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     }
     dirty = false;
     monitorChangedChildren.clear();
-    monitorNeedsFullRescan = false;
     monitorHasContentChange = false;
   }
 
@@ -1436,8 +1436,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     // consume the whole main thread. For active writes in large directories, coalesce into a single leading-edge
     // window before patching modified children in place, without restarting the timer on further writes.
     auto delay = std::clamp(2 * lastScanDuration, kMonitorDelay, kMaxMonitorDelay);
-    if (!monitorNeedsFullRescan && !monitorChangedChildren.empty() && monitorHasContentChange) {
-      delay = std::max(delay, kMonitorWriteQuietDelay);
+    if (monitorHasContentChange) {
+      delay = std::max(delay, kMonitorWriteDelay);
     }
     timer = g_timeout_add_full(
         G_PRIORITY_DEFAULT, static_cast<guint>(delay.count()),
@@ -1446,25 +1446,9 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
             state->timer = 0;
             if (state->updatesDeferred) {
               state->dirty = true;
-            } else if (
-                !state->monitorNeedsFullRescan
-                && !state->monitorChangedChildren.empty()
-                && !state->dirty
-                && state->snapshot.status == DirectoryStatus::Ready
-                && (!state->scan || !state->scan->enumerating)
-            ) {
-              if (!state->patchRunning) {
-                std::vector<std::string> names(
-                    state->monitorChangedChildren.begin(), state->monitorChangedChildren.end()
-                );
-                state->monitorChangedChildren.clear();
-                state->monitorHasContentChange = false;
-                state->beginPatch(std::move(names), true);
-              }
+            } else if (!state->dirty && !state->monitorChangedChildren.empty()) {
+              state->patchChangedChildren();
             } else {
-              state->monitorChangedChildren.clear();
-              state->monitorNeedsFullRescan = false;
-              state->monitorHasContentChange = false;
               state->begin(state->snapshot.status == DirectoryStatus::Ready, true, true);
             }
           }
@@ -1473,6 +1457,22 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
         new std::weak_ptr<State>(weak_from_this()),
         [](gpointer data) { delete static_cast<std::weak_ptr<State>*>(data); }
     );
+  }
+
+  void patchChangedChildren() {
+    if (patchRunning) {
+      return; // applyInPlacePatch() schedules the waiting names.
+    }
+    // Writes also change the free space, which a rescan would have refreshed.
+    if (!scan->filesystemPending) {
+      scan->filesystemPending = true;
+      scan->filesystemError.reset();
+      queryFilesystem();
+    }
+    std::vector<std::string> names(monitorChangedChildren.begin(), monitorChangedChildren.end());
+    monitorChangedChildren.clear();
+    monitorHasContentChange = false;
+    beginPatch(std::move(names), true);
   }
 
   void monitorChanged(GFile* file, GFile* other, GFileMonitorEvent event) {
@@ -1492,7 +1492,6 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
         && snapshot.status == DirectoryStatus::Ready
         && snapshot.entries.size() > kLargeDirPatchThreshold
         && !dirty
-        && !monitorNeedsFullRescan
         && !updatesDeferred
         // A running scan may have read the child already, and a discarded one still owes its full rescan.
         && scan
@@ -1515,9 +1514,14 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
         }
       }
     }
-    monitorNeedsFullRescan = true;
-    monitorChangedChildren.clear();
-    monitorHasContentChange = false;
+    if (!monitorChangedChildren.empty()) {
+      // The rescan covers the waiting writes and must not sit out their longer delay.
+      monitorChangedChildren.clear();
+      monitorHasContentChange = false;
+      if (timer != 0) {
+        g_source_remove(std::exchange(timer, 0));
+      }
+    }
     // Same-directory renames transfer the source identity. A first addition can
     // acknowledge an entry a refresh already discovered; replacements and
     // delete/create sequences still get a new identity at the same name.
