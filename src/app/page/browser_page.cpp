@@ -1206,7 +1206,11 @@ void BrowserPage::pointer(const PointerEvent& event) {
 }
 
 std::optional<luciole::FileTooltipTarget> BrowserPage::fileTooltipAt(float x, float y) const {
-  if (!m_visible || overlay() || m_renameController.editingFile() || m_sidebar.drawerContains(x, y)) {
+  if (!m_savedSettings.showFileTooltips
+      || !m_visible
+      || overlay()
+      || m_renameController.editingFile()
+      || m_sidebar.drawerContains(x, y)) {
     return std::nullopt;
   }
   const luciole::BrowserController* controller = &browser();
@@ -1436,6 +1440,10 @@ void BrowserPage::keyboard(const KeyboardEvent& event) {
     m_menuController.key(event);
     return;
   }
+  // A new tab is active before its first frame builds the scene these handlers use.
+  if (m_root == nullptr) {
+    return;
+  }
   if (m_archiveController.key(event) || m_diskUsageController.key(event)) {
     return;
   }
@@ -1523,7 +1531,7 @@ bool BrowserPage::shortcutKey(const KeyboardEvent& event) {
       && dispatchShortcut(
           event,
           {Action::CopyFiles, Action::CutFiles, Action::PasteFiles, Action::CopyTargetPath, Action::CopyTargetUri,
-           Action::ShowPreview, Action::Undo, Action::Redo}
+           Action::ContainingFolder, Action::ShowPreview, Action::Undo, Action::Redo}
       )) {
     return true;
   }
