@@ -1882,6 +1882,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       folderIdentity = listing.folderIdentity;
     }
     if (listing.unsupported) {
+      // GIO lists the folder from the start, so its first batch replaces any already streamed.
+      snapshot.incrementalResults = false;
       enumerate();
       return;
     }
